@@ -152,33 +152,15 @@ fn parse_os_features(s: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// `url.PathUnescape` when the option holds a `%`.
+/// `url.PathUnescape`, with Go's error text for a bad escape.
 fn decode_os_option(v: &str) -> Result<String, String> {
-    if !v.contains('%') {
-        return Ok(v.into());
-    }
-    let b = v.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = |c: u8| (c as char).to_digit(16);
-            match (b.get(i + 1).and_then(|&c| hex(c)), b.get(i + 2).and_then(|&c| hex(c))) {
-                (Some(h), Some(l)) => {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-                _ => {
-                    let end = (i + 3).min(b.len());
-                    return Err(format!("invalid URL escape {}", super::gofmt::quote(&v[i..end])));
-                }
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    super::util::percent_decode(v).ok_or_else(|| {
+        let b = v.as_bytes();
+        let is_hex = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_hexdigit());
+        let i = (0..b.len()).find(|&i| b[i] == b'%' && !(is_hex(i + 1) && is_hex(i + 2))).unwrap_or(0);
+        let end = (i + 3).min(b.len());
+        format!("invalid URL escape {}", super::gofmt::quote(&v[i..end]))
+    })
 }
 
 fn encode_os_option(v: &str) -> String {
