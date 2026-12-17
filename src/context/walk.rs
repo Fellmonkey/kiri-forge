@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use super::gostr::{base, clean, dir, fmt_list, join};
 use super::pattern::{MatchInfo, Pattern, PatternError, PatternMatcher, go_match};
+use crate::wire::{Reader, put};
 
 /// What the local source asks for. Patterns and paths are bytes, as the
 /// ignore file gives them. `exclude_patterns` are the `.dockerignore`
@@ -248,10 +249,6 @@ impl Known {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
-        let put = |out: &mut Vec<u8>, b: &[u8]| {
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        };
         let mut all: Vec<_> = self.by_path.iter().collect();
         all.sort_by(|a, b| a.0.cmp(b.0));
         out.extend_from_slice(&(all.len() as u64).to_le_bytes());
@@ -269,36 +266,25 @@ impl Known {
         }
     }
 
-    pub fn decode(mut data: &[u8]) -> Option<Known> {
-        fn take<'a>(d: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            if d.len() < n {
-                return None;
-            }
-            let (a, b) = d.split_at(n);
-            *d = b;
-            Some(a)
-        }
-        fn bytes(d: &mut &[u8]) -> Option<Vec<u8>> {
-            let n = u32::from_le_bytes(take(d, 4)?.try_into().ok()?) as usize;
-            Some(take(d, n)?.to_vec())
-        }
-        let n = u64::from_le_bytes(take(&mut data, 8)?.try_into().ok()?);
+    pub fn decode(data: &[u8]) -> Option<Known> {
+        let mut r = Reader(data);
+        let n = r.u64()?;
         let mut by_path = HashMap::with_capacity(n.min(1 << 24) as usize);
         for _ in 0..n {
-            let p = bytes(&mut data)?;
+            let p = r.bytes()?.to_vec();
             let mut stat = [0i64; 6];
             for v in &mut stat {
-                *v = i64::from_le_bytes(take(&mut data, 8)?.try_into().ok()?);
+                *v = r.i64()?;
             }
-            let linkname = bytes(&mut data)?;
-            let k = u32::from_le_bytes(take(&mut data, 4)?.try_into().ok()?);
+            let linkname = r.bytes()?.to_vec();
+            let k = r.u32()?;
             let mut xattrs = Vec::new();
             for _ in 0..k {
-                xattrs.push((bytes(&mut data)?, bytes(&mut data)?));
+                xattrs.push((r.bytes()?.to_vec(), r.bytes()?.to_vec()));
             }
             by_path.insert(p, KnownEntry { stat, linkname, xattrs });
         }
-        data.is_empty().then_some(Known { by_path })
+        r.0.is_empty().then_some(Known { by_path })
     }
 }
 

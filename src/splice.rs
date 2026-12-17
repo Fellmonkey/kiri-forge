@@ -23,8 +23,8 @@ use std::path::Path;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::copyindex::Reader;
 use crate::ports::{Digest, Error};
+use crate::wire::{Reader, put};
 
 /// Each entry of a layer's tar: where its header and body sit and their
 /// sha256s, for the next layer of the same COPY (a body found by its
@@ -252,7 +252,7 @@ impl Bodies {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
         for e in &self.entries {
-            crate::copyindex::put(out, &e.path);
+            put(out, &e.path);
             out.push(e.kind);
             out.extend_from_slice(&e.header);
             out.extend_from_slice(&e.body);

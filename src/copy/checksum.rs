@@ -236,7 +236,7 @@ fn file_header_with(path: &str, st: &Stat, vis: Visible, xattrs: &[(String, Vec<
 }
 
 fn hex_digest(h: Sha256) -> String {
-    format!("sha256:{}", crate::ports::hex(&h.finalize()))
+    crate::ports::digest_text(&h.finalize())
 }
 
 /// The checksum of one file built up from the bytes a copy reads.

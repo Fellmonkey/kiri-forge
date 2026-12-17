@@ -48,7 +48,7 @@ impl Digest {
 
     /// The digest from a finished sha256 of 32 bytes.
     pub fn from_hash(hash: &[u8]) -> Digest {
-        Digest(format!("sha256:{}", hex(hash)))
+        Digest(digest_text(hash))
     }
 
     pub fn as_str(&self) -> &str {
@@ -75,6 +75,24 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
         s.push(HEX[(b & 15) as usize] as char);
     }
     s
+}
+
+/// `sha256:<hex>`, how a digest is written in a file, a name or a message.
+pub(crate) fn digest_text(d: &[u8]) -> String {
+    format!("sha256:{}", hex(d))
+}
+
+/// `sha256:<64 hex>` as 32 bytes; None for anything else.
+pub(crate) fn digest_bytes(d: &str) -> Option<[u8; 32]> {
+    let hex = d.strip_prefix("sha256:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// What can go wrong behind a plug-in point. A step that runs and exits

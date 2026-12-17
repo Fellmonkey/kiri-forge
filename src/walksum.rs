@@ -32,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::context::{Entry, Kind, subtree, walk_cmp, within};
 use crate::copy::{ChecksumOpts, Error, entry_digest};
-use crate::copyindex::{Reader, put};
+use crate::wire::{Reader, put};
 
 /// What an entry's own digest was taken at: device, inode, size (0 for a
 /// folder, as the walk gives it), mtime and ctime in ns, the whole mode.
@@ -401,7 +401,7 @@ impl KeyTree {
         for (i, r) in read_all(&idx, &read_one, at.threads, ctx) {
             let r = r?;
             let e = es[i];
-            let d = digest_bytes(&r.digest).ok_or_else(|| Error::msg(format!("bad digest for {}", fp(e))))?;
+            let d = crate::ports::digest_bytes(&r.digest).ok_or_else(|| Error::msg(format!("bad digest for {}", fp(e))))?;
             let held = r.still && same_as_walked(&r.identity, e);
             if !(held && e.ctime_ns != 0 && e.mtime_ns < limit && e.ctime_ns < limit) {
                 self.racy.push(e.path.clone());
@@ -444,7 +444,7 @@ impl KeyTree {
     /// kept.
     fn finish(&mut self, root_s: &str, ctx: Option<&crate::context::Root>) -> Result<(), Error> {
         if self.target.is_empty() {
-            let header = digest_bytes(&entry_digest(root_s, root_s, ctx)?.digest).ok_or_else(|| Error::msg("bad digest for the root"))?;
+            let header = crate::ports::digest_bytes(&entry_digest(root_s, root_s, ctx)?.digest).ok_or_else(|| Error::msg("bad digest for the root"))?;
             if let Some(r) = self.nodes.get_mut(&Vec::new()) {
                 r.own = header;
             }
@@ -506,19 +506,7 @@ pub(crate) fn name(p: &[u8]) -> &[u8] {
 }
 
 fn text(d: &[u8; 32]) -> String {
-    format!("sha256:{}", crate::ports::hex(d))
-}
-
-fn digest_bytes(d: &str) -> Option<[u8; 32]> {
-    let hex = d.strip_prefix("sha256:")?;
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
+    crate::ports::digest_text(d)
 }
 
 type Read = Result<crate::copy::EntryDigest, Error>;
