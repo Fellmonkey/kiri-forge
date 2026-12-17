@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::shot::{Shot, subtree, walk_cmp, within};
-use super::walk::{Control, Entry, FilterOpt, Known, Kind, WalkError, entry_of, includes_of, left_out_above, walk_added, walk_known};
+use super::walk::{Control, Entry, FilterOpt, Known, Kind, S_IFMT, StatKey, WalkError, entry_of, includes_of, left_out_above, walk_added, walk_known};
 use crate::copyindex::TICK_NS;
 
 /// A finished walk: what it read, the entries it gave in walk order, and
@@ -115,30 +115,23 @@ pub fn walk_warm(root: &super::Root, opt: &FilterOpt, prev: Option<Walked>, know
     Ok((Walked { id: new_id(), shot, entries: Arc::new(entries), taken_ns, fingerprint: fp, includes }, Changes::default()))
 }
 
-#[allow(clippy::unnecessary_cast)]
 fn same(a: &libc::stat, b: &libc::stat) -> bool {
-    a.st_dev == b.st_dev
-        && a.st_ino == b.st_ino
-        && a.st_mode == b.st_mode
+    // The key holds device, inode, mode, size and both times; links, owner
+    // and device number are the rest of what a record stands on.
+    StatKey::raw(a) == StatKey::raw(b)
         && a.st_nlink == b.st_nlink
         && a.st_uid == b.st_uid
         && a.st_gid == b.st_gid
         && a.st_rdev == b.st_rdev
-        && a.st_size == b.st_size
-        && a.st_mtime == b.st_mtime
-        && a.st_mtime_nsec == b.st_mtime_nsec
-        && a.st_ctime == b.st_ctime
-        && a.st_ctime_nsec == b.st_ctime_nsec
 }
 
-#[allow(clippy::unnecessary_cast)]
 fn times(st: &libc::stat) -> (i64, i64) {
-    (super::walk::time_ns(st.st_mtime as i64, st.st_mtime_nsec as i64), super::walk::time_ns(st.st_ctime as i64, st.st_ctime_nsec as i64))
+    let k = StatKey::raw(st);
+    (k.mtime_ns(), k.ctime_ns())
 }
 
-#[allow(clippy::unnecessary_cast)]
 fn kind_bits(st: &libc::stat) -> u32 {
-    st.st_mode as u32 & super::walk::S_IFMT
+    StatKey::raw(st).mode() as u32 & S_IFMT
 }
 
 const DIR: u32 = 0o040000;

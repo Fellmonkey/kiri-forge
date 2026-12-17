@@ -5742,13 +5742,9 @@ mod tests {
         }
         let layer_len = fs::metadata(&layer_path).unwrap().len();
         let diff_id = {
-            let mut hw = HashingWriter {
-                inner: io::sink(),
-                hash: Sha256::new(),
-                bytes: 0,
-            };
+            let mut hw = HashingWriter::new(io::sink());
             io::copy(&mut File::open(&layer_path).unwrap(), &mut hw).unwrap();
-            Digest::from_hash(&hw.hash.finalize())
+            hw.finish().1
         };
         let config = serde_json::to_vec(&json!({
             "architecture": "amd64",

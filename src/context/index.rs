@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 
-use super::walk::{Control, Entry, FilterOpt, Kind, S_IFMT, S_IFREG, WalkError, walk_root};
+use super::walk::{Control, Entry, FilterOpt, Kind, S_IFMT, S_IFREG, StatKey, WalkError, walk_root};
 #[cfg(test)]
 use super::walk::walk;
 use crate::wire::{Reader, put};
@@ -287,12 +287,7 @@ fn now_ns() -> i64 {
 }
 
 fn same_stat(i: &IndexEntry, e: &Entry) -> bool {
-    i.size == e.size
-        && i.mtime_ns == e.mtime_ns
-        && i.ctime_ns == e.ctime_ns
-        && i.ino == e.ino
-        && i.dev == e.dev
-        && i.raw_mode == e.raw_mode
+    StatKey::entry(e) == StatKey::of(i.dev as i64, i.ino as i64, i.size as i64, i.mtime_ns, i.ctime_ns, i.raw_mode as i64)
 }
 
 /// Hashes the entries at `todo`, on `threads` threads.

@@ -1793,6 +1793,7 @@ fn prune_dir_oldest_first(dir: &Path, mut to_free: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn state_root_resolution_precedence() {
