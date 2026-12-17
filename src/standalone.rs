@@ -34,9 +34,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::layertar::{self, Entry, Kind};
 use crate::ports::{
-    CopyLayer, Digest, Error, FolderTime, HttpReply, ImageRecord, ImageSource, LayerBlob, LayerId,
-    LayerStore, MountKind, Network, NewLayer, Platform, PreviousLayer, Removals, ResolvedImage,
-    RootView, StepLayerMode, StepOutcome, StepRequest, StepRunner, Stream, WritableFolder,
+    CopyLayer, Digest, Error, FolderTime, HashingWriter, HttpReply, ImageRecord, ImageSource,
+    LayerBlob, LayerId, LayerStore, MountKind, Network, NewLayer, Platform, PreviousLayer, Removals,
+    ResolvedImage, RootView, StepLayerMode, StepOutcome, StepRequest, StepRunner, Stream,
+    WritableFolder,
 };
 use crate::splice::{Bodies, Previous, Run};
 
@@ -1036,13 +1037,9 @@ impl LocalStore {
             std::process::id(),
             self.tmp_n.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut hw = HashingWriter {
-            inner: File::create(&tmp)?,
-            hash: Sha256::new(),
-            bytes: 0,
-        };
+        let mut hw = HashingWriter::new(File::create(&tmp)?);
         let res = crate::sandbox::write_overlay_upper_tar(&eph.unpacked_dir, &mut hw)
-            .map(|()| Digest::from_hash(&hw.hash.finalize()));
+            .map(|()| hw.finish().1);
         let d = match res {
             Ok(d) => d,
             Err(e) => {
@@ -1139,12 +1136,11 @@ impl LocalStore {
             std::process::id(),
             tmp_n.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut hw = HashingWriter {
-            inner: File::create(&tmp)?,
-            hash: Sha256::new(),
-            bytes: 0,
+        let mut hw = HashingWriter::new(File::create(&tmp)?);
+        let res = match write(&mut hw) {
+            Ok(()) => Ok(hw.finish().1),
+            Err(e) => Err(e),
         };
-        let res = write(&mut hw).map(|()| Digest::from_hash(&hw.hash.finalize()));
         let d = match res {
             Ok(d) => d,
             Err(e) => {
@@ -1728,13 +1724,9 @@ impl LayerStore for LocalStore {
             std::process::id(),
             self.tmp_n.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut hw = HashingWriter {
-            inner: File::create(&tmp)?,
-            hash: Sha256::new(),
-            bytes: 0,
-        };
+        let mut hw = HashingWriter::new(File::create(&tmp)?);
         let checked = fill(&mut hw).and_then(|()| {
-            let got = Digest::from_hash(&hw.hash.finalize());
+            let got = hw.finish().1;
             if &got != diff_id {
                 return Err(Error::Mismatch(format!(
                     "layer said to be {diff_id} hashed to {got}"
@@ -1875,25 +1867,6 @@ pub(crate) fn sweep_stale_sandboxes(dir: &Path, prefix: &str) {
             #[cfg(not(target_os = "linux"))]
             let _ = fs::remove_dir_all(e.path());
         }
-    }
-}
-
-struct HashingWriter<W> {
-    inner: W,
-    hash: Sha256,
-    bytes: u64,
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hash.update(&buf[..n]);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
     }
 }
 

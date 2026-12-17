@@ -95,6 +95,48 @@ pub(crate) fn digest_bytes(d: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// A writer that sha256-hashes and counts every byte it accepts, so a layer
+/// can be streamed out once and measured on the way.
+pub(crate) struct HashingWriter<W> {
+    inner: W,
+    hash: Sha256,
+    written: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        HashingWriter {
+            inner,
+            hash: Sha256::new(),
+            written: 0,
+        }
+    }
+
+    /// Bytes accepted so far.
+    pub(crate) fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// The wrapped writer and the digest of what went through it. The
+    /// wrapped writer is not flushed: callers that buffer flush first.
+    pub(crate) fn finish(self) -> (W, Digest) {
+        (self.inner, Digest::from_hash(&self.hash.finalize()))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// What can go wrong behind a plug-in point. A step that runs and exits
 /// non-zero is not an error: that is [`StepOutcome::exit_code`].
 #[derive(Debug)]

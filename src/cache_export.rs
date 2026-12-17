@@ -28,8 +28,8 @@ use sha2::{Digest as _, Sha256};
 use crate::cache::{CacheEntry, CacheKey, StepCache};
 pub use crate::cache::ExportedTrace;
 use crate::ports::{
-    CopyLayer, Digest, Error, FolderTime, ImageRecord, LayerBlob, LayerId, LayerStore, NewLayer,
-    Platform, PreviousLayer, RootView, StepLayerMode, WritableFolder,
+    CopyLayer, Digest, Error, FolderTime, HashingWriter, ImageRecord, LayerBlob, LayerId,
+    LayerStore, NewLayer, Platform, PreviousLayer, RootView, StepLayerMode, WritableFolder,
 };
 use crate::registry::{PARALLEL_LAYERS, stream_verify_and_decompress_layer};
 use crate::splice::{Bodies, Run};
@@ -1745,36 +1745,13 @@ fn import_one_manifest(
     Ok(())
 }
 
-struct HashingWriter<W: Write> {
-    inner: W,
-    hasher: Sha256,
-    bytes: u64,
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 struct HashingGzWriter {
     encoder: GzEncoder<HashingWriter<io::BufWriter<File>>>,
 }
 
 impl HashingGzWriter {
     fn new(file: File) -> Self {
-        let hw = HashingWriter {
-            inner: io::BufWriter::with_capacity(256 * 1024, file),
-            hasher: Sha256::new(),
-            bytes: 0,
-        };
+        let hw = HashingWriter::new(io::BufWriter::with_capacity(256 * 1024, file));
         HashingGzWriter {
             encoder: GzEncoder::new(hw, Compression::fast()),
         }
@@ -1783,8 +1760,9 @@ impl HashingGzWriter {
     fn finish(self) -> Result<(Digest, u64), Error> {
         let mut hw = self.encoder.finish()?;
         hw.flush()?;
-        let digest = Digest::from_hash(&hw.hasher.finalize());
-        Ok((digest, hw.bytes))
+        let bytes = hw.written();
+        let (_, digest) = hw.finish();
+        Ok((digest, bytes))
     }
 }
 

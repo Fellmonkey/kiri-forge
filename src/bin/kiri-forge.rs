@@ -1210,13 +1210,13 @@ fn dockerfile_before_build(cli: &BuildCli, dockerfile_text: Option<&str>) -> Opt
         Some(df) => std::path::absolute(Path::new(df)).ok()?,
         None => std::path::absolute(Path::new(&cli.context_arg)).ok()?.join("Dockerfile"),
     };
-    match fs::read(&p) {
-        Ok(b) => Some(b),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && p.file_name().is_some_and(|n| n == "Dockerfile") => {
-            fs::read(p.with_file_name("dockerfile")).ok()
-        }
-        Err(_) => None,
-    }
+    let dir = p.parent().unwrap_or(Path::new(""));
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return fs::read(&p).ok();
+    };
+    worker::read_dockerfile(name, |n| fs::read(dir.join(n)))
+        .ok()
+        .map(|(b, _)| b)
 }
 
 /// Whether the build's context is remote: a URL or a git reference, unless
@@ -3405,29 +3405,27 @@ fn prepare_remote_url_context(
         None => {
             let want = dockerfile_opt.unwrap_or("Dockerfile");
             let max = build::MAX_DOCKERFILE as u64 + 1;
-            match tree.read_file_max(want, max) {
-                Ok(b) => {
-                    let n = Path::new(want)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Dockerfile")
-                        .to_owned();
+            let mut fallback = false;
+            match worker::read_dockerfile(want, |n| {
+                fallback = n != want;
+                tree.read_file_max(n, max)
+            }) {
+                Ok((b, _)) => {
+                    let n = if fallback {
+                        "dockerfile".to_owned()
+                    } else {
+                        Path::new(want)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Dockerfile")
+                            .to_owned()
+                    };
                     (b, n)
                 }
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && Path::new(want)
-                            .file_name()
-                            .is_some_and(|n| n == "Dockerfile") =>
-                {
-                    let lower = want
-                        .strip_suffix("Dockerfile")
-                        .map(|d| format!("{d}dockerfile"))
-                        .unwrap_or_else(|| "dockerfile".into());
-                    let b = tree.read_file_max(&lower, max).map_err(|_| {
-                        format!("failed to read dockerfile: open {want}: no such file or directory")
-                    })?;
-                    (b, "dockerfile".to_owned())
+                Err(_) if fallback => {
+                    return Err(format!(
+                        "failed to read dockerfile: open {want}: no such file or directory"
+                    ));
                 }
                 Err(e) => {
                     return Err(format!("failed to read dockerfile: open {want}: {e}"));

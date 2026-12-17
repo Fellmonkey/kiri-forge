@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,13 +22,14 @@ use crate::context::{self, Caller};
 use crate::copyindex::{self, CopyIndex};
 use crate::isolate::Planner;
 use crate::ports::{
-    Cancel, CopyLayer, Digest, Error, FolderTime, HttpReply, ImageRecord, ImageSource, LayerBlob,
-    LayerId, LayerStore, MountKind, Network, NewLayer, Platform, PreviousLayer, Removals,
-    ResolvedImage, RootView, Sharing, StepLayerMode, StepOutcome, StepRequest, StepRunner, Stream,
-    Ulimit, WritableFolder,
+    Cancel, CopyLayer, Digest, Error, FolderTime, HashingWriter, HttpReply, ImageRecord,
+    ImageSource, LayerBlob, LayerId, LayerStore, MountKind, Network, NewLayer, Platform,
+    PreviousLayer, Removals, ResolvedImage, RootView, Sharing, StepLayerMode, StepOutcome,
+    StepRequest, StepRunner, Stream, Ulimit, WritableFolder,
 };
 use crate::rpc::{self, PROTOCOL_VERSION, RpcChannel, b64};
 use crate::splice::{Bodies, Previous, Run};
+use crate::standalone::create_private_dir;
 
 /// Stack size of every build worker thread (64 MiB, matching Kiri's engine).
 pub const BUILD_STACK: usize = 64 << 20;
@@ -181,26 +182,6 @@ pub fn serve(socket_path: &Path, state_dir: &Path) -> io::Result<()> {
         let _ = fs::remove_file(socket_path);
     }
     Ok(())
-}
-
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let meta = fs::symlink_metadata(path)?;
-            if !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} is not a directory", path.display()),
-                ));
-            }
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        }
-        Err(e) => Err(e),
-    }
 }
 
 /// Sweeps stale `tmp` and `binds` entries left by an aborted worker, staying
@@ -763,6 +744,27 @@ fn go_errno(e: &io::Error) -> String {
     }
 }
 
+/// Reads `name`; if that is `Dockerfile` and it is missing, tries
+/// `dockerfile` beside it. Returns the bytes and the name actually read.
+pub fn read_dockerfile(
+    name: &str,
+    mut read: impl FnMut(&str) -> io::Result<Vec<u8>>,
+) -> io::Result<(Vec<u8>, String)> {
+    match read(name) {
+        Ok(b) => Ok((b, name.to_owned())),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && Path::new(name).file_name().is_some_and(|n| n == "Dockerfile") =>
+        {
+            let lower = name
+                .strip_suffix("Dockerfile")
+                .map_or_else(|| "dockerfile".to_owned(), |d| format!("{d}dockerfile"));
+            read(&lower).map(|b| (b, "dockerfile".to_owned()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn read_beneath(root: &context::Root, rel: &Path) -> io::Result<Vec<u8>> {
     let f = root.open_file(rel)?;
     if !f.metadata()?.is_file() {
@@ -868,11 +870,6 @@ fn read_context(
         Some(t) => t.into_bytes(),
         None => {
             let absolute = ask.dockerfile.starts_with('/');
-            let p = if absolute {
-                PathBuf::from(&ask.dockerfile)
-            } else {
-                root_path.join(&ask.dockerfile)
-            };
             let read = |p: &Path, name: &str| {
                 let got = if engine_made && !absolute {
                     let rel = p.strip_prefix(&root_path).unwrap_or(p);
@@ -919,22 +916,36 @@ fn read_context(
                     )
                 })
             };
-            match read(&p, &ask.dockerfile) {
-                Ok(d) => d,
-                Err((io::ErrorKind::NotFound, m))
-                    if p.file_name().is_some_and(|n| n == "Dockerfile") =>
-                {
-                    let lower = ask
-                        .dockerfile
-                        .strip_suffix("Dockerfile")
-                        .map(|d| format!("{d}dockerfile"))
-                        .unwrap_or_default();
-                    let d = read(&p.with_file_name("dockerfile"), &lower)
-                        .map_err(|(k, m2)| if k == io::ErrorKind::NotFound { m } else { m2 })?;
-                    ask.opts.dockerfile_name = "dockerfile".into();
+            let base = if absolute {
+                PathBuf::new()
+            } else {
+                root_path.clone()
+            };
+            let mut first: Option<io::Error> = None;
+            let res = read_dockerfile(&ask.dockerfile, |name| {
+                match read(&base.join(name), name) {
+                    Ok(b) => Ok(b),
+                    Err((k, m)) => {
+                        let e = io::Error::new(k, m);
+                        if name == ask.dockerfile.as_str() {
+                            first = Some(io::Error::new(e.kind(), e.to_string()));
+                            Err(e)
+                        } else if e.kind() == io::ErrorKind::NotFound {
+                            Err(first.take().unwrap_or(e))
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            });
+            match res {
+                Ok((d, name)) => {
+                    if name != ask.dockerfile {
+                        ask.opts.dockerfile_name = name;
+                    }
                     d
                 }
-                Err((_, m)) => return Err(m.into()),
+                Err(e) => return Err(e.to_string().into()),
             }
         }
     };
@@ -966,29 +977,31 @@ fn tree_dockerfile(tree: &crate::copy::Tree, ask: &mut BuildAsk) -> Result<Vec<u
     let fail =
         |e: &io::Error, n: &str| format!("failed to read dockerfile: open {n}: {}", go_errno(e));
     let max = build::MAX_DOCKERFILE as u64 + 1;
-    match tree.read_file_max(&name, max) {
-        Ok(d) => Ok(d),
-        Err(e)
-            if e.kind() == io::ErrorKind::NotFound
-                && Path::new(&name)
-                    .file_name()
-                    .is_some_and(|n| n == "Dockerfile") =>
-        {
-            let lower = name
-                .strip_suffix("Dockerfile")
-                .map(|d| format!("{d}dockerfile"))
-                .unwrap_or_default();
-            let d = tree.read_file_max(&lower, max).map_err(|e2| {
-                if e2.kind() == io::ErrorKind::NotFound {
-                    fail(&e, &name)
-                } else {
-                    fail(&e2, &lower)
+    let mut first: Option<io::Error> = None;
+    let mut tried = name.clone();
+    let res = read_dockerfile(&name, |n| {
+        tried = n.to_owned();
+        match tree.read_file_max(n, max) {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                if n == name {
+                    first = Some(io::Error::new(e.kind(), e.to_string()));
                 }
-            })?;
-            ask.opts.dockerfile_name = "dockerfile".into();
+                Err(e)
+            }
+        }
+    });
+    match res {
+        Ok((d, n)) => {
+            if n != name {
+                ask.opts.dockerfile_name = n;
+            }
             Ok(d)
         }
-        Err(e) => Err(fail(&e, &name)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(fail(first.as_ref().unwrap_or(&e), &name))
+        }
+        Err(e) => Err(fail(&e, &tried)),
     }
 }
 
@@ -1456,25 +1469,6 @@ fn run_golden_op(
 
 // ---- Port implementations over `RpcChannel` ----
 
-struct HashingOut<W> {
-    inner: W,
-    hasher: Sha256,
-    written: u64,
-}
-
-impl<W: io::Write> io::Write for HashingOut<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.written += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 fn can_read_ephemeral_layers(op_req: &Value) -> bool {
     op_req["ephemeral_layer_files"]
         .as_bool()
@@ -1526,21 +1520,18 @@ impl RpcPorts {
 
         let t = crate::timing::span("tar+digest");
         let spliced = {
-            let mut out = HashingOut {
-                inner: BufWriter::with_capacity(256 << 10, ingest_file),
-                hasher: Sha256::new(),
-                written: 0,
-            };
+            let mut out = HashingWriter::new(BufWriter::with_capacity(256 << 10, ingest_file));
             let prev_ref = prev_pair
                 .as_ref()
                 .map(|(tar, bodies)| Previous { tar, bodies });
             let r = crate::layertar::write_spliced(copy, &mut out, prev_ref, effective_runs);
             let flush_r = out.flush();
+            let written = out.written();
             r.and_then(|v| {
                 flush_r
                     .map(|()| {
-                        let digest = Digest::from_hash(&out.hasher.finalize());
-                        (v, digest, out.written)
+                        let digest = out.finish().1;
+                        (v, digest, written)
                     })
                     .map_err(Error::Io)
             })
@@ -2016,16 +2007,13 @@ impl LayerStore for RpcPorts {
             )));
         };
         let filled = {
-            let mut w = HashingOut {
-                inner: BufWriter::with_capacity(256 << 10, File::from(fd)),
-                hasher: Sha256::new(),
-                written: 0,
-            };
+            let mut w = HashingWriter::new(BufWriter::with_capacity(256 << 10, File::from(fd)));
             let r = fill(&mut w);
             let flush_r = w.flush();
+            let written = w.written();
             r.and_then(|()| {
                 flush_r
-                    .map(|()| (Digest::from_hash(&w.hasher.finalize()), w.written))
+                    .map(|()| (w.finish().1, written))
                     .map_err(Error::Io)
             })
         };

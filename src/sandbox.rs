@@ -511,15 +511,14 @@ mod linux {
     use super::portable::*;
 
     use serde_json::{Value, json};
-    use sha2::{Digest as _, Sha256};
 
     use crate::layertar::{self, Entry, Kind};
     use crate::ports::{
-        Digest, Error, LayerId, LayerStore, MountKind, Network, Removals, RootView, Sharing,
-        StepOutcome, StepRequest, Stream, Ulimit, WritableFolder,
+        Digest, Error, HashingWriter, LayerId, LayerStore, MountKind, Network, Removals, RootView,
+        Sharing, StepOutcome, StepRequest, Stream, Ulimit, WritableFolder,
     };
     use crate::rpc::b64;
-    use crate::standalone::LocalStore;
+    use crate::standalone::{LocalStore, create_private_dir};
 
     const RESULT_FD_ENV: &str = "KIRI_SANDBOX_RESULT_FD";
     const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -994,26 +993,6 @@ mod linux {
             });
         }
         Ok(out)
-    }
-
-    fn create_private_dir(path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::DirBuilder::new().mode(0o700).create(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let meta = fs::symlink_metadata(path)?;
-                if !meta.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("{} is not a directory", path.display()),
-                    ));
-                }
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            }
-            Err(e) => Err(e),
-        }
     }
 
     pub fn is_initial_userns_root() -> bool {
@@ -5210,34 +5189,17 @@ mod linux {
     }
 
     fn write_items_to_hashed_tar(items: &[OverlayItem], tar_out: &Path) -> Result<Digest, Error> {
-        struct HashWrite<W> {
-            w: W,
-            h: Sha256,
-        }
-        impl<W: Write> Write for HashWrite<W> {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                let n = self.w.write(buf)?;
-                self.h.update(&buf[..n]);
-                Ok(n)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                self.w.flush()
-            }
-        }
-
         let file = File::create(tar_out)?;
-        let mut hw = HashWrite {
-            w: BufWriter::with_capacity(256 << 10, file),
-            h: Sha256::new(),
-        };
+        let mut hw = HashingWriter::new(BufWriter::with_capacity(256 << 10, file));
         let mut head = Vec::with_capacity(3 * layertar::BLOCK);
         for item in items {
             item.write_to(&mut hw, &mut head)?;
         }
         hw.write_all(&layertar::END)?;
         hw.flush()?;
-        drop(hw.w.into_inner().map_err(|e| e.into_error())?);
-        Ok(Digest::from_hash(&hw.h.finalize()))
+        let (w, digest) = hw.finish();
+        drop(w.into_inner().map_err(|e| e.into_error())?);
+        Ok(digest)
     }
 
     fn walk_overlay_upper_inner(
