@@ -31,6 +31,24 @@ impl Platform {
     pub fn build_default() -> Platform {
         Platform::new("linux", "amd64", "")
     }
+
+    /// The platform as the planner child's wire writes it.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"os": self.os, "architecture": self.architecture, "variant": self.variant, "os_version": self.os_version, "os_features": self.os_features})
+    }
+
+    /// Reads a platform written by [`Platform::to_json`]; absent fields are
+    /// empty.
+    pub fn from_json(v: &serde_json::Value) -> Platform {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        Platform {
+            os: s("os"),
+            architecture: s("architecture"),
+            variant: s("variant"),
+            os_version: s("os_version"),
+            os_features: v["os_features"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_owned)).collect(),
+        }
+    }
 }
 
 const SPECIFIER_RE: &str = "^[A-Za-z0-9_.-]+$";
@@ -333,6 +351,22 @@ mod tests {
         assert_eq!(w.os_version, "10.0.17763");
         assert_eq!(format_all(&w), "windows(10.0.17763)/amd64");
         assert_eq!(format(&w), "windows/amd64");
+    }
+
+    #[test]
+    fn json_round_trips_every_field() {
+        let p = Platform {
+            os: "windows".into(),
+            architecture: "amd64".into(),
+            variant: "v2".into(),
+            os_version: "10.0.17763".into(),
+            os_features: vec!["win32k".into(), "x".into()],
+        };
+        let v = p.to_json();
+        assert_eq!(v["os"], "windows");
+        assert_eq!(v["os_features"], serde_json::json!(["win32k", "x"]));
+        assert_eq!(Platform::from_json(&v), p);
+        assert_eq!(Platform::from_json(&serde_json::json!({})), Platform::default());
     }
 
     #[test]

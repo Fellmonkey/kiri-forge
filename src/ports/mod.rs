@@ -14,10 +14,13 @@
 //! Nothing here is async; output streams through a callback on the caller's
 //! thread.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 mod view;
@@ -180,6 +183,35 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Error::Io(e)
+    }
+}
+
+impl Error {
+    /// The error as `{"kind": ..., "message": ...}`, the form the worker
+    /// protocol and the planner child both put on the wire.
+    pub fn to_json(&self) -> Value {
+        let (kind, message) = match self {
+            Error::NotFound(m) => ("not_found", m.clone()),
+            Error::Refused(m) => ("refused", m.clone()),
+            Error::Mismatch(m) => ("mismatch", m.clone()),
+            Error::Unsupported(m) => ("unsupported", m.clone()),
+            Error::Io(e) => ("io", e.to_string()),
+        };
+        serde_json::json!({ "kind": kind, "message": message })
+    }
+
+    /// Reads an error written by [`Error::to_json`]. An unknown kind, or a
+    /// message that is not a string, reads as an io error, as the wire always
+    /// has.
+    pub fn from_json(v: &Value) -> Error {
+        let msg = v["message"].as_str().unwrap_or("rpc error").to_owned();
+        match v["kind"].as_str() {
+            Some("not_found") => Error::NotFound(msg),
+            Some("refused") => Error::Refused(msg),
+            Some("mismatch") => Error::Mismatch(msg),
+            Some("unsupported") => Error::Unsupported(msg),
+            _ => Error::Io(io::Error::other(msg)),
+        }
     }
 }
 
@@ -356,6 +388,50 @@ pub enum Network {
     None,
     /// Only with the `network.host` entitlement.
     Host,
+}
+
+impl Network {
+    /// The name the mode has on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Network::Default => "default",
+            Network::None => "none",
+            Network::Host => "host",
+        }
+    }
+}
+
+impl FromStr for Network {
+    type Err = String;
+
+    /// `default` (`sandbox`, or nothing, as the worker takes them) is the
+    /// sandbox network; anything else is refused as a netmode.
+    fn from_str(s: &str) -> Result<Network, String> {
+        match s {
+            "" | "default" | "sandbox" => Ok(Network::Default),
+            "none" => Ok(Network::None),
+            "host" => Ok(Network::Host),
+            n => Err(format!("invalid netmode {n}")),
+        }
+    }
+}
+
+/// A string map as a JSON object.
+pub fn map_to_json(m: &BTreeMap<String, String>) -> Value {
+    Value::Object(
+        m.iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect(),
+    )
+}
+
+/// A JSON object as a string map; values that are not strings are left out.
+pub fn map_from_json(v: &Value) -> BTreeMap<String, String> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+        .collect()
 }
 
 /// A mount a RUN asked for. Only what the plan can express today; more
@@ -856,6 +932,28 @@ pub struct Platform {
     pub variant: String,
 }
 
+impl Platform {
+    /// The platform as the worker protocol writes it.
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "os": self.os,
+            "architecture": self.architecture,
+            "variant": self.variant,
+        })
+    }
+
+    /// Reads a platform written by [`Platform::to_json`]; absent fields are
+    /// empty.
+    pub fn from_json(v: &Value) -> Platform {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        Platform {
+            os: s("os"),
+            architecture: s("architecture"),
+            variant: s("variant"),
+        }
+    }
+}
+
 /// A layer of a base image as its manifest lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerBlob {
@@ -932,7 +1030,9 @@ pub struct HttpReply {
 
 #[cfg(test)]
 mod tests {
-    use super::Ulimit;
+    use std::collections::BTreeMap;
+
+    use super::{Error, Network, Ulimit, map_from_json, map_to_json};
 
     #[test]
     fn ulimits_read_as_go_units_reads_them() {
@@ -968,5 +1068,44 @@ mod tests {
                 .starts_with("too many limit value arguments")
         );
         assert!(Ulimit::parse("nofile=x").is_err());
+    }
+
+    #[test]
+    fn network_names_round_trip_and_others_are_refused() {
+        for n in [Network::Default, Network::None, Network::Host] {
+            assert_eq!(n.as_str().parse::<Network>(), Ok(n));
+        }
+        // The names a worker's request may carry, and the one it refuses.
+        assert_eq!("sandbox".parse::<Network>(), Ok(Network::Default));
+        assert_eq!("".parse::<Network>(), Ok(Network::Default));
+        assert_eq!(
+            "weird".parse::<Network>(),
+            Err("invalid netmode weird".to_owned())
+        );
+    }
+
+    #[test]
+    fn errors_keep_their_kind_and_message_in_json() {
+        let v = Error::Refused("no".into()).to_json();
+        assert_eq!(v, serde_json::json!({"kind": "refused", "message": "no"}));
+        assert_eq!(Error::from_json(&v).to_string(), "refused: no");
+        let unknown = serde_json::json!({"kind": "other", "message": "m"});
+        assert_eq!(Error::from_json(&unknown).to_string(), "m");
+    }
+
+    #[test]
+    fn string_maps_go_to_json_and_back() {
+        let m = BTreeMap::from([
+            ("a".to_owned(), "1".to_owned()),
+            ("b".to_owned(), "2".to_owned()),
+        ]);
+        let v = map_to_json(&m);
+        assert_eq!(v, serde_json::json!({"a": "1", "b": "2"}));
+        assert_eq!(map_from_json(&v), m);
+        // Values that are not strings are left out.
+        assert_eq!(
+            map_from_json(&serde_json::json!({"a": 1, "b": "2"})),
+            BTreeMap::from([("b".to_owned(), "2".to_owned())])
+        );
     }
 }

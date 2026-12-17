@@ -783,11 +783,7 @@ mod linux {
                 "env": self.env,
                 "user": self.user,
                 "workdir": self.workdir,
-                "network": match self.network {
-                    Network::Default => "default",
-                    Network::None => "none",
-                    Network::Host => "host",
-                },
+                "network": self.network.as_str(),
                 "hostname": self.hostname,
                 "shm_size": self.shm_size,
                 "ulimits": self.ulimits.iter().map(|u| json!({
@@ -919,11 +915,10 @@ mod linux {
                     .collect(),
                 user: s(v, "user"),
                 workdir: s(v, "workdir"),
-                network: match v["network"].as_str() {
-                    Some("none") => Network::None,
-                    Some("host") => Network::Host,
-                    _ => Network::Default,
-                },
+                network: v["network"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default(),
                 hostname: s(v, "hostname"),
                 shm_size: v["shm_size"].as_u64().unwrap_or(DEFAULT_SHM_BYTES),
                 ulimits: v["ulimits"]

@@ -1330,19 +1330,11 @@ fn build_kiri_request_body(cli: &BuildCli, dockerfile_text: Option<&str>, folder
     );
     body.insert(
         "build_args".into(),
-        cli.build_args
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect::<Map<_, _>>()
-            .into(),
+        kiri_forge::ports::map_to_json(&cli.build_args),
     );
     body.insert(
         "labels".into(),
-        cli.labels
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect::<Map<_, _>>()
-            .into(),
+        kiri_forge::ports::map_to_json(&cli.labels),
     );
     if !cli.target.is_empty() {
         body.insert("target".into(), cli.target.clone().into());

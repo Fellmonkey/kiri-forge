@@ -4191,11 +4191,7 @@ impl RegistryClient {
             "layers": layer_descriptors,
         });
         if !manifest_annotations.is_empty() {
-            let ann: serde_json::Map<String, Value> = manifest_annotations
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
-            manifest_json["annotations"] = Value::Object(ann);
+            manifest_json["annotations"] = crate::ports::map_to_json(manifest_annotations);
         }
         let manifest_bytes =
             serde_json::to_vec(&manifest_json).map_err(|e| io::Error::other(e.to_string()))?;

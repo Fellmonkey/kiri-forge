@@ -472,11 +472,7 @@ fn build_in(dockerfile: &[u8], context: &Path, opts: &Options, ports: Ports<'_>,
                 NamedContext::Url(u) => u.clone(),
             }))
             .collect(),
-        network: match opts.network {
-            ports::Network::Default => plan::Network::Default,
-            ports::Network::None => plan::Network::None,
-            ports::Network::Host => plan::Network::Host,
-        },
+        network: opts.network.into(),
         shm_size: opts.shm_size,
         ulimits: opts.ulimits.clone(),
         context_epoch: opts.context_epoch,
@@ -1465,12 +1461,7 @@ impl<'a> Driver<'a, '_> {
                 env: r.env.clone(),
                 user: r.user.clone(),
                 workdir: r.cwd.clone(),
-                network: match r.network {
-                    plan::Network::None => "none",
-                    plan::Network::Default => "default",
-                    plan::Network::Host => "host",
-                }
-                .into(),
+                network: ports::Network::from(r.network).as_str().into(),
             }),
             plan::Op::Mkdir(_) => StepInput::Other { instruction: inputs },
             plan::Op::Copy(c) => {
@@ -2257,11 +2248,7 @@ impl<'a> Driver<'a, '_> {
             env,
             user: r.user.clone(),
             workdir: r.cwd.clone(),
-            network: match r.network {
-                plan::Network::None => ports::Network::None,
-                plan::Network::Default => ports::Network::Default,
-                plan::Network::Host => ports::Network::Host,
-            },
+            network: r.network.into(),
             mounts,
             // BuildKit's sandbox hostname build arg.
             hostname: self.opts.build_args.get("BUILDKIT_SANDBOX_HOSTNAME").cloned().unwrap_or_default(),

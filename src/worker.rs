@@ -495,17 +495,14 @@ fn git_fallback(ask: &Value) -> Option<&'static str> {
 }
 
 fn parse_platform(v: &Value) -> Platform {
-    let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
-    let os = s("os");
-    let arch = s("architecture");
-    if os.is_empty() && arch.is_empty() {
+    let mut p = Platform::from_json(v);
+    if p.os.is_empty() && p.architecture.is_empty() {
         default_host_platform()
     } else {
-        Platform {
-            os: if os.is_empty() { "linux".into() } else { os },
-            architecture: arch,
-            variant: s("variant"),
+        if p.os.is_empty() {
+            p.os = "linux".into();
         }
+        p
     }
 }
 
@@ -550,13 +547,7 @@ fn parse_build_ask(op_req: &Value) -> Result<BuildAsk, String> {
         .as_str()
         .filter(|c| c.starts_with('/'))
         .ok_or_else(|| "context must be an absolute path".to_owned())?;
-    let pairs = |k: &str| -> BTreeMap<String, String> {
-        v[k].as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-            .collect()
-    };
+    let pairs = |k: &str| -> BTreeMap<String, String> { crate::ports::map_from_json(&v[k]) };
     let strings = |k: &str| -> Vec<String> {
         v[k].as_array()
             .into_iter()
@@ -660,12 +651,7 @@ fn parse_build_ask(op_req: &Value) -> Result<BuildAsk, String> {
         named_contexts.insert(cname.clone(), nc);
     }
 
-    let network = match v["network"].as_str().unwrap_or_default() {
-        "" | "default" | "sandbox" => Network::Default,
-        "none" => Network::None,
-        "host" => Network::Host,
-        n => return Err(format!("invalid netmode {n}")),
-    };
+    let network: Network = v["network"].as_str().unwrap_or_default().parse()?;
 
     let host = parse_platform(&op_req["host"]);
     let ssh_ids = op_req["ssh_ids"]
@@ -1387,12 +1373,7 @@ fn run_golden_op(
     };
     let opts = build::Options {
         target: v["target"].as_str().unwrap_or_default().to_owned(),
-        build_args: v["build_args"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-            .collect(),
+        build_args: crate::ports::map_from_json(&v["build_args"]),
         no_cache: true,
         work: work.join("copy"),
         caller,
@@ -1737,11 +1718,7 @@ impl StepRunner for RpcPorts {
             "env": step.env,
             "user": step.user,
             "workdir": step.workdir,
-            "network": match step.network {
-                Network::Default => "default",
-                Network::None => "none",
-                Network::Host => "host",
-            },
+            "network": step.network.as_str(),
             "mounts": mounts_json,
             "hostname": step.hostname,
             "ulimits": step.ulimits.iter().map(|u| json!({"name": u.name, "soft": u.soft, "hard": u.hard})).collect::<Vec<_>>(),
@@ -2139,11 +2116,7 @@ impl ImageSource for RpcPorts {
             "resolve_image",
             json!({
                 "reference": reference,
-                "platform": {
-                    "os": platform.os,
-                    "architecture": platform.architecture,
-                    "variant": platform.variant,
-                },
+                "platform": platform.to_json(),
             }),
             &[],
         );
