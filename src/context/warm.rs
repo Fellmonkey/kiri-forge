@@ -173,29 +173,20 @@ fn restat(root: &super::Root, shot: &Shot, limit: i64) -> Result<Vec<(usize, std
     }
     // Small runs from a shared counter: folders differ in cost.
     let step = (v.len() / (n * 8)).max(256);
-    let next = AtomicU64::new(0);
-    let work = || {
-        let mut mine = Vec::new();
-        loop {
-            let k = next.fetch_add(1, Ordering::Relaxed) as usize;
-            let lo = k * step;
-            if lo >= v.len() {
-                break;
-            }
-            mine.push((lo, chunk(lo, (lo + step).min(v.len()))));
-        }
-        mine
-    };
-    let parts: Vec<_> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..n).filter_map(|_| std::thread::Builder::new().name("kiri-warm".into()).spawn_scoped(s, work).ok()).collect();
-        // threads the system refuses leave the work to those that started,
-        // or, with none, to this one
-        if workers.is_empty() {
-            return work();
-        }
-        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
-    });
-    let mut parts = parts;
+    let chunks: Vec<(usize, usize)> = (0..v.len())
+        .step_by(step)
+        .map(|lo| (lo, (lo + step).min(v.len())))
+        .collect();
+    let parts = std::sync::Mutex::new(Vec::with_capacity(chunks.len()));
+    crate::ports::parallel_for(&chunks, n, |&(lo, hi)| -> Result<(), WalkError> {
+        let found = chunk(lo, hi);
+        parts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((lo, found));
+        Ok(())
+    })?;
+    let mut parts = parts.into_inner().unwrap_or_else(|p| p.into_inner());
     parts.sort_by_key(|(lo, _)| *lo);
     let mut out = Vec::new();
     for (_, p) in parts {

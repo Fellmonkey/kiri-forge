@@ -98,6 +98,61 @@ pub(crate) fn digest_bytes(d: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Runs `f` over `items` on at most `workers` threads, each taking the next
+/// item from one shared counter (items differ in cost, so fixed shares would
+/// leave threads idle). The first error stops the other workers and is
+/// returned; the rest of `items` is left undone. Threads the system refuses
+/// leave the work to those that started, or to this thread when none did.
+pub(crate) fn parallel_for<T: Sync, E: Send>(
+    items: &[T],
+    workers: usize,
+    f: impl Fn(&T) -> Result<(), E> + Sync,
+) -> Result<(), E> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if items.is_empty() {
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let error: Mutex<Option<E>> = Mutex::new(None);
+    let work = || {
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                return;
+            };
+            if let Err(e) = f(item) {
+                failed.store(true, Ordering::Relaxed);
+                error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_or_insert(e);
+                return;
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        let mut started = 0;
+        for _ in 0..workers.min(items.len()) {
+            // A thread the system refuses is one fewer worker.
+            if std::thread::Builder::new().spawn_scoped(s, work).is_ok() {
+                started += 1;
+            }
+        }
+        if started == 0 {
+            work();
+        }
+    });
+    match error.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 /// A writer that sha256-hashes and counts every byte it accepts, so a layer
 /// can be streamed out once and measured on the way.
 pub(crate) struct HashingWriter<W> {

@@ -3918,40 +3918,15 @@ impl RegistryClient {
         missing.sort_by_key(|a| std::cmp::Reverse(a.size));
         PULL.expect(&missing);
 
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let first_err: Mutex<Option<Error>> = Mutex::new(None);
         let workers = PARALLEL_LAYERS.min(missing.len());
-
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        if failed.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(layer) = missing.get(idx) else {
-                            return;
-                        };
-                        if let Err(e) =
-                            self.import_layer_with_retry(store, rref, layer, Some(&failed), None)
-                        {
-                            failed.store(true, Ordering::Relaxed);
-                            first_err
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get_or_insert(e);
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-
-        if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
-        }
+        // The pool's own failure flag is not the retry loop's: a worker that
+        // fails stops the others' retries too.
+        let stop = AtomicBool::new(false);
+        crate::ports::parallel_for(&missing, workers, |layer| -> Result<(), Error> {
+            self.import_layer_with_retry(store, rref, layer, Some(&stop), None)
+                .map(|_| ())
+                .inspect_err(|_| stop.store(true, Ordering::Relaxed))
+        })?;
         store.flush()?;
         Ok(())
     }
@@ -4008,44 +3983,17 @@ impl RegistryClient {
     ) -> Result<HashMap<Digest, PushLayer>, Error> {
         let compressed_map: Mutex<HashMap<Digest, PushLayer>> =
             Mutex::new(HashMap::with_capacity(unique_layers.len()));
-        let comp_err: Mutex<Option<Error>> = Mutex::new(None);
-        let comp_idx = AtomicUsize::new(0);
         let comp_workers = PARALLEL_LAYERS.min(unique_layers.len().max(1));
 
         if !unique_layers.is_empty() {
-            std::thread::scope(|s| {
-                for _ in 0..comp_workers {
-                    s.spawn(|| {
-                        loop {
-                            if comp_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                                return;
-                            }
-                            let i = comp_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some(diff_id) = unique_layers.get(i) else {
-                                return;
-                            };
-                            match prepare_push_layer(store, diff_id) {
-                                Ok(info) => {
-                                    compressed_map
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(diff_id.clone(), info);
-                                }
-                                Err(e) => {
-                                    comp_err
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .get_or_insert(e);
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        }
-        if let Some(e) = comp_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
+            crate::ports::parallel_for(unique_layers, comp_workers, |diff_id| -> Result<(), Error> {
+                let info = prepare_push_layer(store, diff_id)?;
+                compressed_map
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(diff_id.clone(), info);
+                Ok(())
+            })?;
         }
         Ok(compressed_map
             .into_inner()
@@ -4111,62 +4059,33 @@ impl RegistryClient {
         let uploaded_blobs = AtomicUsize::new(0);
         let skipped_blobs = AtomicUsize::new(0);
         if !tasks.is_empty() {
-            let next = AtomicUsize::new(0);
-            let failed = AtomicBool::new(false);
-            let first_err: Mutex<Option<Error>> = Mutex::new(None);
             let workers = PARALLEL_LAYERS.min(tasks.len());
-            std::thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        loop {
-                            if failed.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(task) = tasks.get(idx) else {
-                                return;
-                            };
-                            let res = (|| -> Result<(), Error> {
-                                if self.blob_exists(target, base, &task.digest)? {
-                                    skipped_blobs.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    match task.payload {
-                                        BlobPayload::File(p) => {
-                                            self.upload_blob_file(
-                                                target,
-                                                base,
-                                                &task.digest,
-                                                task.size,
-                                                p,
-                                            )?;
-                                        }
-                                        BlobPayload::Original(layer) => {
-                                            let path = store.original_blob(layer)?;
-                                            self.upload_blob_file(target, base, &task.digest, task.size, &path)?;
-                                        }
-                                        BlobPayload::Bytes(b) => {
-                                            self.upload_blob_bytes(target, base, &task.digest, b)?;
-                                        }
-                                    }
-                                    uploaded_blobs.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Ok(())
-                            })();
-                            if let Err(e) = res {
-                                failed.store(true, Ordering::Relaxed);
-                                first_err
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .get_or_insert(e);
-                                return;
-                            }
+            crate::ports::parallel_for(&tasks, workers, |task| -> Result<(), Error> {
+                if self.blob_exists(target, base, &task.digest)? {
+                    skipped_blobs.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    match task.payload {
+                        BlobPayload::File(p) => {
+                            self.upload_blob_file(
+                                target,
+                                base,
+                                &task.digest,
+                                task.size,
+                                p,
+                            )?;
                         }
-                    });
+                        BlobPayload::Original(layer) => {
+                            let path = store.original_blob(layer)?;
+                            self.upload_blob_file(target, base, &task.digest, task.size, &path)?;
+                        }
+                        BlobPayload::Bytes(b) => {
+                            self.upload_blob_bytes(target, base, &task.digest, b)?;
+                        }
+                    }
+                    uploaded_blobs.fetch_add(1, Ordering::Relaxed);
                 }
-            });
-            if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                return Err(e);
-            }
+                Ok(())
+            })?;
         }
         let uploaded_blobs = uploaded_blobs.load(Ordering::Relaxed);
         let skipped_blobs = skipped_blobs.load(Ordering::Relaxed);
@@ -5181,41 +5100,32 @@ impl ImageSource for RegistrySource {
             PULL.expect(std::iter::once(layer).chain(&siblings));
             if !siblings.is_empty() {
                 siblings.sort_by_key(|a| std::cmp::Reverse(a.size));
-                let next = AtomicUsize::new(0);
-                let failed = AtomicBool::new(false);
-                let bg_err: Mutex<Option<Error>> = Mutex::new(None);
+                let stop = AtomicBool::new(false);
                 let bg_workers = (PARALLEL_LAYERS - 1).min(siblings.len());
 
+                // The layer streams into `out` on this thread while the
+                // others are pulled beside it, on the shared pool.
                 let fg_res = std::thread::scope(|s| {
-                    for _ in 0..bg_workers {
-                        s.spawn(|| {
-                            loop {
-                                if failed.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let idx = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(sib) = siblings.get(idx) else {
-                                    return;
-                                };
-                                let r =
-                                    self.pull_layer_once(store, &rref, sib, Some(&failed));
-                                if let Err(e) = r {
-                                    failed.store(true, Ordering::Relaxed);
-                                    bg_err
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .get_or_insert(e);
-                                    return;
-                                }
+                    let bg = s.spawn(|| {
+                        crate::ports::parallel_for(&siblings, bg_workers, |sib| {
+                            let r = self.pull_layer_once(store, &rref, sib, Some(&stop));
+                            if r.is_err() {
+                                stop.store(true, Ordering::Relaxed);
                             }
                         });
                     }
                     let res =
                         self.pull_layer_once_tee(store, &rref, layer, None, Some(&mut *out));
                     if res.is_err() {
-                        failed.store(true, Ordering::Relaxed);
+                        stop.store(true, Ordering::Relaxed);
                     }
-                    res
+                    let bg_res = bg
+                        .join()
+                        .unwrap_or_else(|p| panic::resume_unwind(p));
+                    match res {
+                        Err(e) => Err(e),
+                        Ok(()) => bg_res,
+                    }
                 });
 
                 let teed = fg_res?;
