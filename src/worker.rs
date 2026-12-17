@@ -1203,6 +1203,36 @@ fn execute_build(
     }
 }
 
+/// One step's collected output while a golden build runs. Log frames are
+/// appended as bytes and turned into the step's JSON `Value` once at the end,
+/// so a step that writes N bytes costs O(N) instead of O(N²).
+#[derive(Default)]
+struct StepLog {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    error: Option<String>,
+}
+
+/// The `steps` array of a golden result, in step-name order, keeping the
+/// shape the per-frame `Value` had: `name`, `stdout` and `stderr` always,
+/// `error` only when one happened.
+fn step_logs_to_values(steps: BTreeMap<String, StepLog>) -> Vec<Value> {
+    steps
+        .into_iter()
+        .map(|(name, log)| {
+            let mut step = json!({
+                "name": name,
+                "stdout": String::from_utf8_lossy(&log.stdout),
+                "stderr": String::from_utf8_lossy(&log.stderr),
+            });
+            if let Some(error) = log.error {
+                step["error"] = json!(error);
+            }
+            step
+        })
+        .collect()
+}
+
 fn run_golden_op(
     state: &WorkerState,
     sock: UnixStream,
@@ -1267,13 +1297,11 @@ fn run_golden_op(
         direct_images: Mutex::new(HashMap::new()),
     };
     let mut names: HashMap<usize, String> = HashMap::new();
-    let mut steps: BTreeMap<String, Value> = BTreeMap::new();
+    let mut steps: BTreeMap<String, StepLog> = BTreeMap::new();
     let mut on_event = |e: Event<'_>| match e {
         Event::Start { vertex, name } => {
             names.insert(vertex, name.to_owned());
-            steps
-                .entry(name.to_owned())
-                .or_insert_with(|| json!({"name": name, "stdout": "", "stderr": ""}));
+            steps.entry(name.to_owned()).or_default();
         }
         Event::Log {
             vertex,
@@ -1281,22 +1309,15 @@ fn run_golden_op(
             data,
         } => {
             if let Some(s) = names.get(&vertex).and_then(|n| steps.get_mut(n)) {
-                let key = if stream == Stream::Stdout {
-                    "stdout"
-                } else {
-                    "stderr"
-                };
-                let text = format!(
-                    "{}{}",
-                    s[key].as_str().unwrap_or_default(),
-                    String::from_utf8_lossy(data)
-                );
-                s[key] = json!(text);
+                match stream {
+                    Stream::Stdout => s.stdout.extend_from_slice(data),
+                    Stream::Stderr => s.stderr.extend_from_slice(data),
+                }
             }
         }
         Event::Error { vertex, message } => {
             if let Some(s) = names.get(&vertex).and_then(|n| steps.get_mut(n)) {
-                s["error"] = json!(message);
+                s.error = Some(message.to_owned());
             }
         }
         _ => {}
@@ -1315,7 +1336,7 @@ fn run_golden_op(
     );
     drop(ports);
     let _ = fs::remove_dir_all(&work);
-    let steps_vec: Vec<Value> = steps.into_values().collect();
+    let steps_vec = step_logs_to_values(steps);
     let payload = match result {
         Err(e) => json!({"steps": steps_vec, "error": e.0}),
         Ok(Outcome::Unsupported(why)) => json!({"steps": steps_vec, "unsupported": why}),
@@ -2281,5 +2302,77 @@ mod tests {
         assert!(!can_read_ephemeral_layers(&json!({
             "ephemeral_layer_files": false,
         })));
+    }
+
+    /// The golden build's step-log handler, old shape: rebuild the whole
+    /// string and repack it into a `Value` on every frame.
+    fn old_step_log_accumulation(total: usize) -> Duration {
+        const CHUNK: usize = 4 << 10;
+        let frame = vec![b'a'; CHUNK];
+        let mut names: HashMap<usize, String> = HashMap::new();
+        names.insert(7, "step".to_owned());
+        let mut steps: BTreeMap<String, Value> = BTreeMap::new();
+        steps.insert(
+            "step".to_owned(),
+            json!({"name": "step", "stdout": "", "stderr": ""}),
+        );
+        let start = Instant::now();
+        for _ in 0..total / CHUNK {
+            if let Some(s) = names.get(&7).and_then(|n| steps.get_mut(n)) {
+                let text = format!(
+                    "{}{}",
+                    s["stdout"].as_str().unwrap_or_default(),
+                    String::from_utf8_lossy(&frame)
+                );
+                s["stdout"] = json!(text);
+            }
+        }
+        let steps_vec: Vec<Value> = steps.into_values().collect();
+        let took = start.elapsed();
+        std::hint::black_box(steps_vec);
+        took
+    }
+
+    fn median3(mut run: impl FnMut() -> Duration) -> Duration {
+        let mut runs = [run(), run(), run()];
+        runs.sort();
+        runs[1]
+    }
+
+    /// The same handler, new shape: append bytes, convert once at the end.
+    fn new_step_log_accumulation(total: usize) -> Duration {
+        const CHUNK: usize = 4 << 10;
+        let frame = vec![b'a'; CHUNK];
+        let mut names: HashMap<usize, String> = HashMap::new();
+        names.insert(7, "step".to_owned());
+        let mut steps: BTreeMap<String, StepLog> = BTreeMap::new();
+        steps.entry("step".to_owned()).or_default();
+        let start = Instant::now();
+        for _ in 0..total / CHUNK {
+            if let Some(s) = names.get(&7).and_then(|n| steps.get_mut(n)) {
+                s.stdout.extend_from_slice(&frame);
+            }
+        }
+        let steps_vec = step_logs_to_values(steps);
+        let took = start.elapsed();
+        std::hint::black_box(steps_vec);
+        took
+    }
+
+    /// Not a check: times log accumulation over 4 and 16 MiB of 4 KiB
+    /// frames, run by hand with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn step_log_accumulation_bench() {
+        for mib in [4usize, 16] {
+            let bytes = mib << 20;
+            let old = median3(|| old_step_log_accumulation(bytes));
+            let new = median3(|| new_step_log_accumulation(bytes));
+            println!(
+                "{mib} MiB: old {:.1} ms, new {:.1} ms",
+                old.as_secs_f64() * 1e3,
+                new.as_secs_f64() * 1e3
+            );
+        }
     }
 }
