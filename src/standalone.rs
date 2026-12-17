@@ -1907,13 +1907,8 @@ fn check_rel_path(p: &str) -> Result<(), Error> {
         if part.is_empty() || part == "." || part == ".." {
             return Err(Error::Refused(format!("bad layer path {p:?}")));
         }
-        if part.starts_with(".wh.") {
-            return Err(Error::Refused(format!(
-                "/{p}: names starting .wh. cannot be kept in a layer"
-            )));
-        }
     }
-    Ok(())
+    layertar::check_entry_name(p)
 }
 
 fn path_sort_key(p: &str) -> Vec<Vec<u8>> {

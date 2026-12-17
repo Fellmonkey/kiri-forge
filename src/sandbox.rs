@@ -1043,49 +1043,62 @@ mod linux {
         missing
     }
 
+    /// Unpacks the layers `spec` needs that the store does not hold yet: none
+    /// is nothing to do, one is unpacked here, more are spread by `fan_out`.
+    fn unpack_missing<F>(
+        unpacked_root: &Path,
+        spec: &SandboxSpec,
+        in_userns: bool,
+        fan_out: F,
+    ) -> io::Result<()>
+    where
+        F: FnOnce(&Path, &[&LayerSpec], bool) -> io::Result<()>,
+    {
+        let missing = collect_unique_missing_layers(unpacked_root, spec);
+        match missing.len() {
+            0 => Ok(()),
+            1 => unpack_layer_cached(unpacked_root, missing[0], in_userns).map(|_| ()),
+            _ => fan_out(unpacked_root, &missing, in_userns),
+        }
+    }
+
     fn unpack_layers_parallel_threads(
         unpacked_root: &Path,
         spec: &SandboxSpec,
         effective_userns: bool,
     ) -> io::Result<()> {
-        let missing = collect_unique_missing_layers(unpacked_root, spec);
-        if missing.is_empty() {
-            return Ok(());
-        }
-        if missing.len() == 1 {
-            unpack_layer_cached(unpacked_root, missing[0], effective_userns)?;
-            return Ok(());
-        }
-        let next = AtomicUsize::new(0);
-        let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
-        let workers = missing.len().min(4);
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| {
-                    loop {
-                        if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                            return;
+        unpack_missing(unpacked_root, spec, effective_userns, |unpacked_root, missing, in_userns| {
+            let next = AtomicUsize::new(0);
+            let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+            let workers = missing.len().min(4);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                                return;
+                            }
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(layer) = missing.get(i) else {
+                                return;
+                            };
+                            if let Err(e) = unpack_layer_cached(unpacked_root, layer, in_userns)
+                            {
+                                first_err
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get_or_insert(e);
+                                return;
+                            }
                         }
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(layer) = missing.get(i) else {
-                            return;
-                        };
-                        if let Err(e) = unpack_layer_cached(unpacked_root, layer, effective_userns)
-                        {
-                            first_err
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .get_or_insert(e);
-                            return;
-                        }
-                    }
-                });
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                return Err(e);
             }
-        });
-        if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(e);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn unpack_layers_parallel_procs(
@@ -1093,84 +1106,78 @@ mod linux {
         spec: &SandboxSpec,
         effective_userns: bool,
     ) -> io::Result<()> {
-        let missing = collect_unique_missing_layers(unpacked_root, spec);
-        if missing.is_empty() {
-            return Ok(());
-        }
-        if missing.len() == 1 {
-            unpack_layer_cached(unpacked_root, missing[0], effective_userns)?;
-            return Ok(());
-        }
-        let n_workers = missing.len().min(4);
-        let (err_r, err_w) = pipe_cloexec()?;
-        let mut children = Vec::with_capacity(n_workers);
-        for worker_idx in 0..n_workers {
-            // SAFETY: single-threaded process before `pid1 = fork()`.
-            let pid = unsafe { libc::fork() };
-            if pid < 0 {
-                let err = io::Error::last_os_error();
-                for c in children {
-                    // SAFETY: cleaning up already forked workers before returning error.
-                    unsafe {
-                        libc::kill(c, libc::SIGKILL);
-                        let mut st = 0;
-                        libc::waitpid(c, &mut st, 0);
-                    }
-                }
-                return Err(err);
-            }
-            if pid == 0 {
-                set_pdeathsig_kill();
-                drop(err_r);
-                for (i, layer) in missing.iter().enumerate() {
-                    if i % n_workers != worker_idx {
-                        continue;
-                    }
-                    if let Err(e) = unpack_layer_cached(unpacked_root, layer, effective_userns) {
-                        let msg = format!("unpack layer {}: {e}\n", layer.diff_id);
-                        let bytes = msg.as_bytes();
-                        // SAFETY: writing error diagnostic to pipe before `_exit`.
+        unpack_missing(unpacked_root, spec, effective_userns, |unpacked_root, missing, in_userns| {
+            let n_workers = missing.len().min(4);
+            let (err_r, err_w) = pipe_cloexec()?;
+            let mut children = Vec::with_capacity(n_workers);
+            for worker_idx in 0..n_workers {
+                // SAFETY: single-threaded process before `pid1 = fork()`.
+                let pid = unsafe { libc::fork() };
+                if pid < 0 {
+                    let err = io::Error::last_os_error();
+                    for c in children {
+                        // SAFETY: cleaning up already forked workers before returning error.
                         unsafe {
-                            libc::write(err_w.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
-                            libc::_exit(1);
+                            libc::kill(c, libc::SIGKILL);
+                            let mut st = 0;
+                            libc::waitpid(c, &mut st, 0);
                         }
                     }
+                    return Err(err);
                 }
-                drop(err_w);
-                // SAFETY: immediate worker exit after finishing assigned layers.
-                unsafe { libc::_exit(0) };
-            }
-            children.push(pid);
-        }
-        drop(err_w);
-        let mut err_buf = Vec::new();
-        let _ = File::from(err_r).read_to_end(&mut err_buf);
-        let mut failed_status = None;
-        for c in children {
-            let mut st = 0;
-            loop {
-                // SAFETY: waiting on worker child `c`.
-                let r = unsafe { libc::waitpid(c, &mut st, 0) };
-                if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
+                if pid == 0 {
+                    set_pdeathsig_kill();
+                    drop(err_r);
+                    for (i, layer) in missing.iter().enumerate() {
+                        if i % n_workers != worker_idx {
+                            continue;
+                        }
+                        if let Err(e) = unpack_layer_cached(unpacked_root, layer, in_userns) {
+                            let msg = format!("unpack layer {}: {e}\n", layer.diff_id);
+                            let bytes = msg.as_bytes();
+                            // SAFETY: writing error diagnostic to pipe before `_exit`.
+                            unsafe {
+                                libc::write(err_w.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+                                libc::_exit(1);
+                            }
+                        }
+                    }
+                    drop(err_w);
+                    // SAFETY: immediate worker exit after finishing assigned layers.
+                    unsafe { libc::_exit(0) };
                 }
-                break;
+                children.push(pid);
             }
-            if (!libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0) && failed_status.is_none() {
-                failed_status = Some(st);
+            drop(err_w);
+            let mut err_buf = Vec::new();
+            let _ = File::from(err_r).read_to_end(&mut err_buf);
+            let mut failed_status = None;
+            for c in children {
+                let mut st = 0;
+                loop {
+                    // SAFETY: waiting on worker child `c`.
+                    let r = unsafe { libc::waitpid(c, &mut st, 0) };
+                    if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if (!libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0) && failed_status.is_none() {
+                    failed_status = Some(st);
+                }
             }
-        }
-        if !err_buf.is_empty() {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&err_buf).trim().to_owned(),
-            ));
-        }
-        if let Some(st) = failed_status {
-            return Err(io::Error::other(format!(
-                "parallel unpack worker failed (status {st})"
-            )));
-        }
-        Ok(())
+            if !err_buf.is_empty() {
+                return Err(io::Error::other(
+                    String::from_utf8_lossy(&err_buf).trim().to_owned(),
+                ));
+            }
+            if let Some(st) = failed_status {
+                return Err(io::Error::other(format!(
+                    "parallel unpack worker failed (status {st})"
+                )));
+            }
+            Ok(())
+        })
     }
 
     pub(super) struct SshProxyGuard {
@@ -5123,13 +5130,8 @@ mod linux {
             if part.is_empty() || part == "." || part == ".." {
                 return Err(Error::Refused(format!("bad layer path {p:?}")));
             }
-            if part.starts_with(".wh.") {
-                return Err(Error::Refused(format!(
-                    "/{p}: names starting .wh. cannot be kept in a layer"
-                )));
-            }
         }
-        Ok(())
+        layertar::check_entry_name(p)
     }
 
     /// Orders layer paths like the old `BTreeMap<Vec<Vec<u8>>>` key did
