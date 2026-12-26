@@ -1015,20 +1015,20 @@ impl<'a> Converter<'a> {
     /// Resolving the stages runs this every ONBUILD round, and dispatch
     /// runs it again; nothing is copied twice: a round skips a stage whose
     /// base has not changed, and the last stage starting from a base takes
-    /// its state over (`reuse_base`) instead of copying it.
+    /// its state over (`reuse_base`) instead of copying it. Taking still
+    /// pays the charge: the budget bounds the state a stage inherits from
+    /// its base, not just the allocations a clone happens to make.
     fn init_state(&mut self, d: usize, reuse_base: bool) -> Result<(), Error> {
         let Some(b) = self.states[d].base else { return Ok(()) };
         if self.states[d].initialized && !self.states[b].dispatched {
             return Ok(());
         }
-        if !reuse_base {
-            let (img, args) = (&self.states[b].image, &self.states[b].build_args);
-            // each arg: the struct and its three strings, as the allocator rounds them
-            let arg = |a: &instructions::KeyValuePairOptional| std::mem::size_of_val(a) + a.key.len() + a.value.as_ref().map_or(0, String::len) + a.doc_comment.len() + 48;
-            let bytes = img.bytes() + args.iter().map(arg).sum::<usize>();
-            let loc = self.states[d].stage.location.clone();
-            crate::dockerfile::limits::charge(bytes).map_err(|e| err_at(e, &loc))?;
-        }
+        let (img, args) = (&self.states[b].image, &self.states[b].build_args);
+        // each arg: the struct and its three strings, as the allocator rounds them
+        let arg = |a: &instructions::KeyValuePairOptional| std::mem::size_of_val(a) + a.key.len() + a.value.as_ref().map_or(0, String::len) + a.doc_comment.len() + 48;
+        let bytes = img.bytes() + args.iter().map(arg).sum::<usize>();
+        let loc = self.states[d].stage.location.clone();
+        crate::dockerfile::limits::charge(bytes).map_err(|e| err_at(e, &loc))?;
         let st = self.states[b].st.clone();
         let platform = self.states[b].platform.clone();
         let workdir_set = self.states[b].workdir_set;
