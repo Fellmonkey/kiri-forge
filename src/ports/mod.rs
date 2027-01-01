@@ -155,12 +155,14 @@ pub(crate) fn parallel_for<T: Sync, E: Send>(
 
 /// A writer that sha256-hashes and counts every byte it accepts, so a layer
 /// can be streamed out once and measured on the way.
+#[cfg(feature = "bundled")]
 pub(crate) struct HashingWriter<W> {
     inner: W,
     hash: Sha256,
     written: u64,
 }
 
+#[cfg(feature = "bundled")]
 impl<W: Write> HashingWriter<W> {
     pub(crate) fn new(inner: W) -> Self {
         HashingWriter {
@@ -182,6 +184,7 @@ impl<W: Write> HashingWriter<W> {
     }
 }
 
+#[cfg(feature = "bundled")]
 impl<W: Write> Write for HashingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;

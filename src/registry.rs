@@ -5100,32 +5100,41 @@ impl ImageSource for RegistrySource {
             PULL.expect(std::iter::once(layer).chain(&siblings));
             if !siblings.is_empty() {
                 siblings.sort_by_key(|a| std::cmp::Reverse(a.size));
-                let stop = AtomicBool::new(false);
+                let next = AtomicUsize::new(0);
+                let failed = AtomicBool::new(false);
+                let bg_err: Mutex<Option<Error>> = Mutex::new(None);
                 let bg_workers = (PARALLEL_LAYERS - 1).min(siblings.len());
 
-                // The layer streams into `out` on this thread while the
-                // others are pulled beside it, on the shared pool.
                 let fg_res = std::thread::scope(|s| {
-                    let bg = s.spawn(|| {
-                        crate::ports::parallel_for(&siblings, bg_workers, |sib| {
-                            let r = self.pull_layer_once(store, &rref, sib, Some(&stop));
-                            if r.is_err() {
-                                stop.store(true, Ordering::Relaxed);
+                    for _ in 0..bg_workers {
+                        s.spawn(|| {
+                            loop {
+                                if failed.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let idx = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(sib) = siblings.get(idx) else {
+                                    return;
+                                };
+                                let r =
+                                    self.pull_layer_once(store, &rref, sib, Some(&failed));
+                                if let Err(e) = r {
+                                    failed.store(true, Ordering::Relaxed);
+                                    bg_err
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get_or_insert(e);
+                                    return;
+                                }
                             }
                         });
                     }
                     let res =
                         self.pull_layer_once_tee(store, &rref, layer, None, Some(&mut *out));
                     if res.is_err() {
-                        stop.store(true, Ordering::Relaxed);
+                        failed.store(true, Ordering::Relaxed);
                     }
-                    let bg_res = bg
-                        .join()
-                        .unwrap_or_else(|p| panic::resume_unwind(p));
-                    match res {
-                        Err(e) => Err(e),
-                        Ok(()) => bg_res,
-                    }
+                    res
                 });
 
                 let teed = fg_res?;
