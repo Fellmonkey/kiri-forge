@@ -26,3 +26,8 @@ src/standalone.rs::a_same_size_same_mtime_index_rewrite_is_merged_by_inode	#65	s
 tests/registry_standalone.rs::an_interrupted_layer_download_is_retried_and_the_build_succeeds	#65	a teed layer download cut off mid-body failed the build because import_layer_with_retry gave teed layers only one attempt
 tests/convert.rs::sibling_stages_inherit_env_and_build_args_before_reuse_base	#71	reuse_base moving the last child's base state could break an earlier sibling's inherited env and build args
 tests/convert.rs::onbuild_resolution_over_multiple_rounds_does_not_duplicate_state	#71	with the initialized guard, multi-round ONBUILD resolution could duplicate base state or triggers across rounds
+src/update.rs::resolves_redirect_locations_and_rejects_disallowed_schemes	#72	redirect resolution must keep same-origin path redirects while rejecting bare relative, empty Location and non-HTTP(S) schemes
+src/update.rs::verify_remote_gpg_sums_fetches_via_fallible_spawn	#72	parallel SHA256SUMS and SHA256SUMS.asc fetches exercise the fallible scoped-thread fetch path and still reject invalid signatures
+src/worker.rs::step_logs_to_values_preserves_step_json_contract	#72	accumulating golden step logs as bytes could have changed the steps JSON shape (name, stdout, stderr, error, lossy UTF-8) or quadratic string rebuilding
+src/rpc.rs::b64_decode_accepts_whitespace_and_rejects_invalid_input	#72	the Cow-borrowing base64 decoder could have broken whitespace stripping, padding or malformed character rejection
+src/rpc.rs::send_frame_writes_exact_length_prefix_and_rejects_oversized_frames	#72	serializing straight into the wire buffer could have written a wrong 4-byte length prefix or accepted a frame larger than MAX_FRAME
